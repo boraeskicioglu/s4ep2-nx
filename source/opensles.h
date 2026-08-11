@@ -19,6 +19,8 @@ void opensles_shutdown(void);
 // FMV audio ring (movie_player.c), mixed into the SDL output beside the engine.
 int opensles_movie_begin(int requested_rate);              // -> device rate, 0 on fail
 int opensles_movie_queue(const int16_t *pcm, int frames);  // interleaved stereo
+// Add queued FMV PCM to an existing S16 stereo device buffer.
+void opensles_movie_mix_s16(int16_t *out, int frames);
 void opensles_movie_set_paused(int paused);
 uint64_t opensles_movie_samples_played(void);
 void opensles_movie_end(void);

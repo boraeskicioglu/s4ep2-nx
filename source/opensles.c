@@ -302,6 +302,30 @@ static void mix_movie(int32_t *acc, int frames) {
   SDL_UnlockMutex(g_movie_lock);
 }
 
+void opensles_movie_mix_s16(int16_t *out, int frames) {
+  if (!out || frames <= 0 || !g_movie_lock)
+    return;
+  SDL_LockMutex(g_movie_lock);
+  if (!g_movie_active || g_movie_paused || !g_movie_pcm) {
+    SDL_UnlockMutex(g_movie_lock);
+    return;
+  }
+  const int n = g_movie_count < frames ? g_movie_count : frames;
+  for (int i = 0; i < n; i++) {
+    const int idx = (g_movie_head + i) % MOVIE_RING_FRAMES;
+    int32_t l = (int32_t)out[i * 2 + 0] + g_movie_pcm[idx * 2 + 0];
+    int32_t r = (int32_t)out[i * 2 + 1] + g_movie_pcm[idx * 2 + 1];
+    if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
+    if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
+    out[i * 2 + 0] = (int16_t)l;
+    out[i * 2 + 1] = (int16_t)r;
+  }
+  g_movie_head = (g_movie_head + n) % MOVIE_RING_FRAMES;
+  g_movie_count -= n;
+  g_movie_samples_played += (uint64_t)n;
+  SDL_UnlockMutex(g_movie_lock);
+}
+
 static void SDLCALL audio_callback(void *ud, Uint8 *stream, int len) {
   (void)ud;
 
@@ -635,9 +659,9 @@ int opensles_movie_begin(int requested_rate) {
   if (!g_movie_lock || !g_movie_pcm)
     return 0;
 
-  ensure_device(requested_rate > 0 ? requested_rate : 48000);
-  if (!g_dev)
-    return 0;
+  // The port's main audio.c mixer already owns Switch's only SDL device.
+  // The FMV ring is drained by that callback through opensles_movie_mix_s16().
+  const int device_rate = requested_rate > 0 ? requested_rate : 44100;
 
   SDL_LockMutex(g_movie_lock);
   g_movie_active = 1;
@@ -646,7 +670,7 @@ int opensles_movie_begin(int requested_rate) {
   g_movie_count = 0;
   g_movie_samples_played = 0;
   SDL_UnlockMutex(g_movie_lock);
-  return g_dev_rate;
+  return device_rate;
 }
 
 int opensles_movie_queue(const int16_t *pcm, int frames) {

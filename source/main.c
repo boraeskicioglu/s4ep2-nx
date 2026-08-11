@@ -6,6 +6,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <pthread.h>
@@ -21,6 +22,7 @@
 #include "jni_fake.h"
 #include "asset.h"
 #include "audio.h"
+#include "movie_player.h"
 
 pthread_t g_main_thread;
 
@@ -265,7 +267,7 @@ static void *game_update_loop(void *arg) {
   
   int process_count = 0;
   while (!jni_quit_requested) {
-    if (should_resume_video && e_activeGame) {
+    if (should_resume_video == 1 && e_activeGame) {
       debugPrintf("JNI: Resuming engine from game thread with activeGame(true, 128)...\n");
       should_resume_video = 0;
       e_activeGame(fake_env, NULL, 1, 128); // 128 = REASON_PAUSE::PAUSE_INTRO_VIDEO
@@ -305,6 +307,19 @@ static void OPENSSL_cpuid_setup_hook(void) {
   // Do nothing, no-op
 }
 
+static int get_language_id(const char *lang) {
+  if (strcasecmp(lang, "ja") == 0 || strcasecmp(lang, "jp") == 0) return 0;
+  if (strcasecmp(lang, "en") == 0 || strcasecmp(lang, "us") == 0) return 1;
+  if (strcasecmp(lang, "fr") == 0) return 2;
+  if (strcasecmp(lang, "de") == 0 || strcasecmp(lang, "ge") == 0) return 3;
+  if (strcasecmp(lang, "it") == 0) return 4;
+  if (strcasecmp(lang, "es") == 0 || strcasecmp(lang, "sp") == 0) return 5;
+  if (strcasecmp(lang, "zh") == 0 || strcasecmp(lang, "ch") == 0) return 6; // Simplified Chinese
+  if (strcasecmp(lang, "ta") == 0) return 7; // Traditional Chinese (Taiwan)
+  if (strcasecmp(lang, "ko") == 0) return 8; // Korean
+  return 1; // default to English
+}
+
 int main(int argc, char *argv[]) {
   g_main_thread = pthread_self();
   debugPrintf("Main thread ID: %lu\n", (unsigned long)g_main_thread);
@@ -339,6 +354,7 @@ int main(int argc, char *argv[]) {
     debugPrintf("SDL_Init(audio) failed: %s\n", SDL_GetError());
 
   audio_init();
+  movie_init();
 
   if (!egl_init())
     fatal_error("Failed to create an OpenGL ES 2.0 context.");
@@ -422,9 +438,11 @@ int main(int argc, char *argv[]) {
     e_SetGamePath(fake_env, thiz, 255, obb_loc, 0);
   }
 
-  // Set default language ID (1 = English)
+  // Set language ID from config
   if (e_SetLanguageId) {
-    e_SetLanguageId(fake_env, thiz, 1);
+    int lang_id = get_language_id(config.language);
+    e_SetLanguageId(fake_env, thiz, lang_id);
+    debugPrintf("JNI: SetLanguageId(%d) for language '%s'\n", lang_id, config.language);
   }
 
   // Initialize engine graphics
@@ -462,6 +480,15 @@ int main(int argc, char *argv[]) {
       continue;
     }
 
+    // JNI video requests originate on game_update_loop, but the EGL context is
+    // current only on this thread. Playback blocks rendering just like Android
+    // hides the GLSurfaceView while its VideoView is active.
+    if (movie_process_request()) {
+      if (should_resume_video == 2)
+        should_resume_video = 1;
+      continue;
+    }
+
     // Input
     int gmPadValue = update_keys();
     if (e_SetPadData) {
@@ -493,6 +520,7 @@ int main(int argc, char *argv[]) {
   pthread_join(file_thread, NULL);
 
   if (e_pauseEvent) e_pauseEvent(fake_env, thiz);
+  movie_shutdown();
   audio_shutdown();
   egl_deinit();
   plExit();

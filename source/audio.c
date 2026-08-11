@@ -13,6 +13,7 @@
 #include <SDL2/SDL.h>
 
 #include "audio.h"
+#include "opensles.h"
 
 #define DR_MP3_IMPLEMENTATION
 #include "dr_mp3.h"
@@ -366,6 +367,9 @@ static void audio_callback(void *userdata, uint8_t *stream, int len) {
     out[f * 2] = (int16_t)mix_l;
     out[f * 2 + 1] = (int16_t)mix_r;
   }
+
+  // FMV audio shares this device; Switch's SDL backend permits only one.
+  opensles_movie_mix_s16(out, frames_to_write);
 }
 
 // API implementation

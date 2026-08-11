@@ -1,10 +1,10 @@
-/* movie_player.c -- FMV cutscene playback (ffmpeg over the cocos GLES2 surface)
+/* movie_player.c -- FMV cutscene playback (FFmpeg over the Fox GLES2 surface)
  *
- * The cutscenes are assets/001.dat..008.dat (and 007-en.dat): MP4 (H.264 + AAC)
- * XOR-obfuscated with out[i] = in[i] ^ (0xFF - (i & 0xFF)). The engine drives
- * them via Cocos2dxVideoHelper; movie_play() de-obfuscates, decodes, draws over
- * the engine surface and feeds audio to the opensles movie ring. Blocking, like
- * the software keyboard. Adapted from the CR3 Switch port.
+ * Sonic's cutscenes are ordinary MPEG-4/AAC .mp4 files in assets/. The game
+ * requests them from its update thread through AudioHelper, while EGL belongs
+ * to the main thread. The request bridge below preserves Android's asynchronous
+ * VideoSetDataSource/VideoIsPlaying behaviour and performs the blocking decode
+ * on the render thread. Adapted from the CR3 Switch port.
  *
  * This software may be modified and distributed under the terms
  * of the MIT license. See the LICENSE file for details.
@@ -30,11 +30,91 @@
 #include "asset.h"
 #include "util.h"
 
-static void (*g_gl_invalidate)(void); // cocos2d::GL::invalidateStateCache
+static void (*g_gl_invalidate)(void); // optional engine GL state-cache reset
+
+static Mutex g_request_lock;
+static int g_request_pending;
+static int g_request_playing;
+static char g_request_name[512];
 
 void movie_set_gl_invalidate(void (*fn)(void)) { g_gl_invalidate = fn; }
 
-// Read the whole movie by asset name, undoing the .dat XOR obfuscation.
+void movie_init(void) {
+  mutexInit(&g_request_lock);
+  g_request_pending = 0;
+  g_request_playing = 0;
+  g_request_name[0] = 0;
+}
+
+int movie_request(const char *name) {
+  if (!name || !name[0]) {
+    debugPrintf("movie: rejected empty request\n");
+    return 0;
+  }
+
+  mutexLock(&g_request_lock);
+  if (g_request_playing) {
+    debugPrintf("movie: request '%s' ignored while '%s' is active\n",
+                name, g_request_name);
+    mutexUnlock(&g_request_lock);
+    return 0;
+  }
+
+  // Android's MovieHelper.setVideoSource appends .mp4 if the name contains no
+  // dot. libfox passes "cutscene1", "cutscene9-1", etc.
+  if (strchr(name, '.'))
+    snprintf(g_request_name, sizeof(g_request_name), "%s", name);
+  else
+    snprintf(g_request_name, sizeof(g_request_name), "%s.mp4", name);
+
+  g_request_pending = 1;
+  g_request_playing = 1;
+  debugPrintf("movie: queued %s\n", g_request_name);
+  mutexUnlock(&g_request_lock);
+  return 1;
+}
+
+int movie_is_playing(void) {
+  int playing;
+  mutexLock(&g_request_lock);
+  playing = g_request_playing;
+  mutexUnlock(&g_request_lock);
+  return playing;
+}
+
+int movie_process_request(void) {
+  char name[sizeof(g_request_name)];
+
+  mutexLock(&g_request_lock);
+  if (!g_request_pending) {
+    mutexUnlock(&g_request_lock);
+    return 0;
+  }
+  snprintf(name, sizeof(name), "%s", g_request_name);
+  g_request_pending = 0;
+  mutexUnlock(&g_request_lock);
+
+  debugPrintf("movie: starting %s on render thread\n", name);
+  int handled = movie_play(name);
+
+  mutexLock(&g_request_lock);
+  g_request_playing = 0;
+  g_request_name[0] = 0;
+  mutexUnlock(&g_request_lock);
+  debugPrintf("movie: finished %s (handled=%d)\n", name, handled);
+  return 1;
+}
+
+void movie_shutdown(void) {
+  opensles_movie_end();
+  mutexLock(&g_request_lock);
+  g_request_pending = 0;
+  g_request_playing = 0;
+  g_request_name[0] = 0;
+  mutexUnlock(&g_request_lock);
+}
+
+// Read the whole movie by asset name.
 static uint8_t *read_movie(const char *name, int *out_size) {
   if (!name || !name[0])
     return NULL;
@@ -56,12 +136,6 @@ static uint8_t *read_movie(const char *name, int *out_size) {
   }
   AAsset_close_fake(a);
   if (got != sz) { free(data); return NULL; }
-
-  // the .dat cutscenes are XOR-obfuscated MP4s (plain files would not be)
-  const size_t n = strlen(name);
-  if (n >= 4 && !strcmp(name + n - 4, ".dat"))
-    for (int64_t i = 0; i < sz; i++)
-      data[i] ^= (uint8_t)(0xFFu - ((uint64_t)i & 0xFFu));
 
   *out_size = (int)sz;
   return data;
@@ -114,7 +188,7 @@ typedef struct {
   int sw, sh;
 } GLVid;
 
-static int gl_init(GLVid *g) {
+static int gl_init(GLVid *g, int vw, int vh) {
   memset(g, 0, sizeof(*g));
   GLint vp[4] = { 0, 0, 0, 0 };
   glGetIntegerv(GL_VIEWPORT, vp); // the engine's current viewport == screen
@@ -137,6 +211,10 @@ static int gl_init(GLVid *g) {
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  // Allocate texture storage once. Reallocating with glTexImage2D every frame
+  // causes expensive Mesa/GPU synchronisation on Switch.
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, vw, vh, 0, GL_RGBA,
+               GL_UNSIGNED_BYTE, NULL);
   return 1;
 }
 
@@ -159,7 +237,8 @@ static void gl_draw(GLVid *g, const uint8_t *rgba, int vw, int vh) {
   glUseProgram(g->prog);
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, g->tex);
-  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, vw, vh, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+  glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vw, vh, GL_RGBA,
+                  GL_UNSIGNED_BYTE, rgba);
   glUniform1i(g->uTex, 0);
   glEnableVertexAttribArray(g->aPos);
   glEnableVertexAttribArray(g->aTex);
@@ -210,6 +289,8 @@ int movie_play(const char *name) {
   AVPacket *pkt = NULL;
   AVFrame *frame = NULL;
   int vidx = -1, aidx = -1, vw = 0, vh = 0, dev_rate = 48000;
+  int displayed_frames = 0;
+  uint64_t playback_start = 0;
   GLVid gl; int gl_ok = 0;
   MemBuf mem = { mdata, msize, 0 };
   PadState pad;
@@ -244,8 +325,9 @@ int movie_play(const char *name) {
     if (!sws || !rgba) goto done;
   }
 
-  dev_rate = opensles_movie_begin(48000);
-  if (dev_rate <= 0) dev_rate = 48000;
+  // audio.c owns a fixed 44.1 kHz SDL device; resample the movie into it.
+  dev_rate = opensles_movie_begin(44100);
+  if (dev_rate <= 0) dev_rate = 44100;
   opensles_movie_set_paused(0); // play as soon as audio is queued
 
   if (aidx >= 0) {
@@ -264,13 +346,20 @@ int movie_play(const char *name) {
     } else { aidx = -1; }
   }
 
-  gl_ok = gl_init(&gl);
+  gl_ok = gl_init(&gl, vw, vh);
   pkt = av_packet_alloc();
   frame = av_frame_alloc();
 
   const double tb_v = av_q2d(fmt->streams[vidx]->time_base);
+  const double pts_origin = fmt->streams[vidx]->start_time != AV_NOPTS_VALUE
+                              ? (double)fmt->streams[vidx]->start_time * tb_v : 0.0;
+  const double declared_duration = fmt->streams[vidx]->duration != AV_NOPTS_VALUE
+                                     ? (double)fmt->streams[vidx]->duration * tb_v
+                                     : (fmt->duration > 0
+                                          ? (double)fmt->duration / AV_TIME_BASE : 0.0);
   const double tickHz = (double)armGetSystemTickFreq();
   const uint64_t t0 = armGetSystemTick();
+  playback_start = t0;
 
   while (!stop && av_read_frame(fmt, pkt) >= 0) {
     if (pkt->stream_index == aidx && adec && swr && apcm) {
@@ -285,23 +374,39 @@ int movie_play(const char *name) {
     } else if (pkt->stream_index == vidx) {
       if (avcodec_send_packet(vdec, pkt) == 0) {
         while (avcodec_receive_frame(vdec, frame) == 0) {
+          double pts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
+                         ? (double)frame->best_effort_timestamp * tb_v - pts_origin : 0.0;
+          if (pts < 0.0) pts = 0.0;
+
+          // These legacy MPEG-4 files contain packed frames beyond the MP4
+          // track duration. Android stops at the declared duration; without
+          // this guard FFmpeg exposes the cutscene a second time.
+          if (declared_duration > 0.0 && pts + 0.0005 >= declared_duration) {
+            debugPrintf("movie: reached declared duration %.3fs at pts %.3fs\n",
+                        declared_duration, pts);
+            stop = 1;
+            break;
+          }
+
           uint8_t *dst[4] = { rgba, NULL, NULL, NULL };
           int dstst[4] = { vw * 4, 0, 0, 0 };
           sws_scale(sws, (const uint8_t *const *)frame->data, frame->linesize, 0, vh, dst, dstst);
 
-          // pace each frame to its PTS against the audio clock (else wall time)
-          double pts = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
-                         ? (double)frame->best_effort_timestamp * tb_v : 0.0;
+          // Use wall time as the master clock. Waiting on consumed audio
+          // samples can deadlock when the current video packet precedes the
+          // next audio packet: the audio clock stops and demux cannot advance.
           for (int spin = 0; spin < 2000 && !stop; spin++) {
-            double clk = (aidx >= 0)
-                           ? (double)opensles_movie_samples_played() / (double)dev_rate
-                           : (double)(armGetSystemTick() - t0) / tickHz;
+            double clk = (double)(armGetSystemTick() - t0) / tickHz;
             if (clk + 0.001 >= pts) break;
             svcSleepThread(2000000ull); // 2ms
             if (skip_pressed(&pad)) stop = 1;
           }
           if (skip_pressed(&pad)) stop = 1;
-          if (gl_ok) { gl_draw(&gl, rgba, vw, vh); gl_present(); }
+          if (gl_ok) {
+            gl_draw(&gl, rgba, vw, vh);
+            gl_present();
+            displayed_frames++;
+          }
           if (stop) break;
         }
       }
@@ -311,8 +416,18 @@ int movie_play(const char *name) {
 
 done:
   if (gl_ok) gl_free(&gl);
-  if (g_gl_invalidate) g_gl_invalidate(); // we changed GL state behind cocos's back
+  if (g_gl_invalidate) g_gl_invalidate(); // we changed GL state behind the engine's back
+  uint64_t played_samples = opensles_movie_samples_played();
   opensles_movie_end();
+  if (playback_start && displayed_frames > 0) {
+    double elapsed = (double)(armGetSystemTick() - playback_start) /
+                     (double)armGetSystemTickFreq();
+    double audio_seconds = dev_rate > 0 ? (double)played_samples / dev_rate : 0.0;
+    debugPrintf("movie: stats %s frames=%d elapsed=%.2fs avg=%.1f fps audio=%.2fs\n",
+                name, displayed_frames, elapsed,
+                elapsed > 0.0 ? (double)displayed_frames / elapsed : 0.0,
+                audio_seconds);
+  }
   if (pkt) av_packet_free(&pkt);
   if (frame) av_frame_free(&frame);
   if (swr) swr_free(&swr);

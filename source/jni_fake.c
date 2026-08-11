@@ -17,6 +17,7 @@
 #include "util.h"
 #include "jni_fake.h"
 #include "audio.h"
+#include "movie_player.h"
 
 #define JNI_OK 0
 #define JNI_VERSION_1_6 0x00010006
@@ -263,6 +264,7 @@ static void *j_NewByteArray(void *env, int len);
 static int is_frequent_jni_call(const char *name) {
   if (!name) return 0;
   if (strcmp(name, "GetMusicState") == 0 ||
+      strcmp(name, "VideoIsPlaying") == 0 ||
       strcmp(name, "PlaySound") == 0 ||
       strcmp(name, "StopSound") == 0 ||
       strcmp(name, "PauseSound") == 0 ||
@@ -342,7 +344,11 @@ static void call_void(const char *cls, const char *name, va_list va) {
   }
   if (eq(cls, "com/sega/f2fextension/Android_Utils") && eq(name, "playIntroVideo")) {
     extern volatile int should_resume_video;
-    should_resume_video = 1;
+    // base.apk stores the SEGA intro in res/raw. Installation copies it beside
+    // the other loose videos, and the render thread resumes the engine on end.
+    should_resume_video = 2; // waiting for main-thread movie completion
+    if (!movie_request("sega_720.mp4"))
+      should_resume_video = 1; // no request accepted: resume without blocking
     return;
   }
   if (eq(cls, "com/mineloader/fox/FoxActivity_Core")) {
@@ -491,10 +497,13 @@ static jint call_int(const char *cls, const char *name, va_list va) {
       return state;
     }
     if (eq(name, "VideoSetDataSource")) {
+      const char *name = obj_str(va_arg(va, void *));
+      debugPrintf("JNI: VideoSetDataSource('%s')\n", name);
+      movie_request(name);
       return 1;
     }
     if (eq(name, "VideoIsPlaying")) {
-      return 0;
+      return movie_is_playing();
     }
     if (eq(name, "isDoneBuildSp") || eq(name, "isDoneBuildBgm")) {
       return 1;

@@ -36,8 +36,12 @@ ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
 # SDL2 backs windowing/input/audio. GLESv2/EGL/glapi/drm_nouveau are the
-# shader pipeline the Fox engine renders with (pulled in by mesa).
-LIBS	:= -lSDL2 -lGLESv2 -lEGL -lglapi -ldrm_nouveau -lpng -lz -lnx -lm
+# shader pipeline the Fox engine renders with (pulled in by mesa). FFmpeg and
+# its codec dependencies decode the MPEG-4/AAC cutscenes from the APK assets.
+LIBS	:= -lSDL2 -lGLESv2 -lEGL -lglapi -ldrm_nouveau \
+			-Wl,--start-group -lavformat -lavcodec -lswresample -lswscale -lavutil \
+			-ldav1d -lopus -lvorbisidec -lwebp -logg -Wl,--end-group \
+			-lpng -lbz2 -lz -lnx -lm
 
 #---------------------------------------------------------------------------------
 # list of directories containing libraries, this must be the top level containing
